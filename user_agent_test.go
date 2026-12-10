@@ -79,7 +79,7 @@ func TestUserAgent_AddComment(t *testing.T) {
 func TestDefaultUserAgent(t *testing.T) {
 	ua := DefaultUserAgent[dummyProvider]()
 
-	if !strings.HasPrefix(ua, "pbergman-libdns-client-utils") {
+	if !strings.HasPrefix(ua, "pbergman-http-client-utils") {
 		t.Errorf("expected User-Agent to start with module owner and base name, got %q", ua)
 	}
 

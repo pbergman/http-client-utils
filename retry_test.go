@@ -102,18 +102,12 @@ func TestRetryTransport_CustomDelayParser(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("expected 200 OK, got %d", resp.StatusCode)
-	}
-	if calls.Load() != 2 {
-		t.Errorf("expected 2 calls, got %d", calls.Load())
-	}
-	if elapsed < 1*time.Second {
-		t.Errorf("expected at least 1s wait from X-Rate-Limit-Reset, waited %v", elapsed)
+	if resp.StatusCode != http.StatusOK || calls.Load() != 2 || elapsed < 1*time.Second {
+		t.Errorf("unexpected result: status=%d calls=%d elapsed=%v", resp.StatusCode, calls.Load(), elapsed)
 	}
 }
 
-func TestRetryTransport_FallbackToBackoffAndStopAtMaxAttempts(t *testing.T) {
+func TestRetryTransport_CustomBackoffAndStopAtMaxAttempts(t *testing.T) {
 	var calls atomic.Int32
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -123,21 +117,17 @@ func TestRetryTransport_FallbackToBackoffAndStopAtMaxAttempts(t *testing.T) {
 	defer server.Close()
 
 	cfg := &mockRetryConfig{
-		maxAttempts: 2,
+		maxAttempts: 3,
 		retryCodes:  []int{http.StatusBadGateway},
 	}
 
-	parser := func(resp *http.Response) (time.Duration, string, bool) {
-		return 0, "", false
-	}
+	rt := NewRetryTransport(http.DefaultTransport, cfg, &testLogger{t: t}, nil)
+	rt.SetBackoffDelay(func(attempt uint) time.Duration {
+		return 20 * time.Millisecond
+	})
 
-	rt := NewRetryTransport(http.DefaultTransport, cfg, &testLogger{t: t}, parser)
 	client := &http.Client{Transport: rt}
-
-	start := time.Now()
 	resp, err := client.Get(server.URL)
-	elapsed := time.Since(start)
-
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -146,11 +136,52 @@ func TestRetryTransport_FallbackToBackoffAndStopAtMaxAttempts(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Errorf("expected 502 Bad Gateway, got %d", resp.StatusCode)
 	}
-	if calls.Load() != 2 {
-		t.Errorf("expected exactly 2 calls, got %d", calls.Load())
+	if calls.Load() != 3 {
+		t.Errorf("expected exactly 3 calls, got %d", calls.Load())
 	}
-	if elapsed < 1*time.Second {
-		t.Errorf("expected 1s backoff on first retry, waited %v", elapsed)
+}
+
+func TestRetryTransport_Voters(t *testing.T) {
+	var calls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-No-Retry", "true")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	cfg := &mockRetryConfig{
+		maxAttempts: 3,
+		retryCodes:  []int{http.StatusServiceUnavailable},
+	}
+
+	rt := NewRetryTransport(http.DefaultTransport, cfg, &testLogger{t: t}, nil)
+	rt.SetBackoffDelay(func(uint) time.Duration { return 10 * time.Millisecond })
+
+	// Abstain- en Retry-voters laten de poging door, maar VoteDeny stopt de retry direct
+	rt.AddVoter(func(resp *http.Response, attempt int) Vote {
+		return VoteAbstain
+	})
+	rt.AddVoter(func(resp *http.Response, attempt int) Vote {
+		if resp.Header.Get("X-No-Retry") == "true" {
+			return VoteDeny
+		}
+		return VoteRetry
+	})
+
+	client := &http.Client{Transport: rt}
+	resp, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 Service Unavailable, got %d", resp.StatusCode)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("expected voter VoteDeny to stop retries after 1 call, got %d", calls.Load())
 	}
 }
 
@@ -177,53 +208,40 @@ func TestRetryTransport_PostBodyRewind(t *testing.T) {
 	}
 
 	rt := NewRetryTransport(http.DefaultTransport, cfg, &testLogger{t: t}, nil)
-	client := &http.Client{Transport: rt}
+	rt.SetBackoffDelay(func(uint) time.Duration { return 10 * time.Millisecond })
 
+	client := &http.Client{Transport: rt}
 	resp, err := client.Post(server.URL, "application/json", bytes.NewBufferString(payload))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusCreated {
-		t.Errorf("expected 201 Created, got %d", resp.StatusCode)
-	}
-	if calls.Load() != 2 {
-		t.Errorf("expected 2 calls, got %d", calls.Load())
+	if resp.StatusCode != http.StatusCreated || calls.Load() != 2 {
+		t.Errorf("expected 201 Created after 2 calls, got %d after %d calls", resp.StatusCode, calls.Load())
 	}
 }
 
 func TestRetryTransport_ContextCancelDuringWait(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resetAt := time.Now().Add(30 * time.Second).Unix()
-		w.Header().Set("X-Rate-Limit-Reset", strconv.FormatInt(resetAt, 10))
-		w.WriteHeader(http.StatusTooManyRequests)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
 
 	cfg := &mockRetryConfig{
 		maxAttempts: 3,
-		retryCodes:  []int{http.StatusTooManyRequests},
+		retryCodes:  []int{http.StatusServiceUnavailable},
 	}
 
-	parser := func(resp *http.Response) (time.Duration, string, bool) {
-		if val := resp.Header.Get("X-Rate-Limit-Reset"); val != "" {
-			if ts, err := strconv.ParseInt(val, 10, 64); err == nil {
-				if d := time.Until(time.Unix(ts, 0)); d > 0 {
-					return d, "X-Rate-Limit-Reset", true
-				}
-			}
-		}
-		return 0, "", false
-	}
+	rt := NewRetryTransport(http.DefaultTransport, cfg, &testLogger{t: t}, nil)
+	rt.SetBackoffDelay(func(uint) time.Duration { return 10 * time.Second })
 
-	rt := NewRetryTransport(http.DefaultTransport, cfg, &testLogger{t: t}, parser)
-	client := &http.Client{Transport: rt}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	client := &http.Client{Transport: rt}
+
 	_, err := client.Do(req)
 	if err == nil {
 		t.Fatal("expected context deadline exceeded error, got nil")

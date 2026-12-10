@@ -28,6 +28,17 @@ func (f LoggerFunc) Log(message string, args ...any) {
 //   - ok: true if a valid delay was extracted and should be used instead of exponential backoff.
 type DelayParser func(resp *http.Response) (delay time.Duration, reason string, ok bool)
 
+type Vote int8
+
+const (
+	VoteDeny    Vote = -1
+	VoteAbstain Vote = 0
+	VoteRetry   Vote = 1
+)
+
+// RetryVoter evaluates an attempted HTTP round trip and votes on whether it should be retried.
+type RetryVoter func(response *http.Response, attempt int) Vote
+
 type RetryConfig interface {
 	// GetMaxAttempts should return the maximum number of attempts,
 	// including the initial request, before the client fails.
@@ -37,34 +48,70 @@ type RetryConfig interface {
 	GetRetryCodes() []int
 }
 
-type RetryTransport struct {
+type RetryBackoffDelay func(attempt uint) time.Duration
+
+type RetryTransport interface {
+	http.RoundTripper
+	AddVoter(voter RetryVoter)
+	SetBackoffDelay(delay RetryBackoffDelay)
+}
+
+type retryTransport struct {
 	inner  http.RoundTripper
 	config RetryConfig
 	parser DelayParser
 	logger Logger
+	voters []RetryVoter
+	delay  RetryBackoffDelay
 }
 
-func NewRetryTransport(inner http.RoundTripper, config RetryConfig, logger Logger, parser DelayParser) http.RoundTripper {
+func NewRetryTransport(inner http.RoundTripper, config RetryConfig, logger Logger, parser DelayParser, voters ...RetryVoter) RetryTransport {
 
 	if inner == nil {
 		inner = http.DefaultTransport
 	}
 
-	return &RetryTransport{
+	return &retryTransport{
 		inner:  inner,
+		delay:  delay,
 		config: config,
 		logger: logger,
 		parser: parser,
+		voters: voters,
 	}
 }
 
-func (t *RetryTransport) log(message string, args ...any) {
+func (t *retryTransport) SetBackoffDelay(delay RetryBackoffDelay) {
+	t.delay = delay
+}
+
+func (t *retryTransport) AddVoter(voter RetryVoter) {
+	t.voters = append(t.voters, voter)
+}
+
+func (t *retryTransport) log(message string, args ...any) {
 	if t.logger != nil {
 		t.logger.Log(message, args...)
 	}
 }
 
-func (t *RetryTransport) send(request *http.Request) (*http.Response, bool, error) {
+func (t *retryTransport) vote(response *http.Response, attempt int) bool {
+	for i, c := 0, len(t.voters); i < c; i++ {
+
+		if t.voters[i] == nil {
+			continue
+		}
+
+		if VoteDeny == t.voters[i](response, attempt) {
+			t.log("skipping retry after HTTP %d: denied by voter", response.StatusCode)
+			return false
+		}
+	}
+
+	return true
+}
+
+func (t *retryTransport) send(request *http.Request) (*http.Response, bool, error) {
 
 	response, err := t.inner.RoundTrip(request)
 
@@ -77,11 +124,18 @@ func (t *RetryTransport) send(request *http.Request) (*http.Response, bool, erro
 
 }
 
-func (t *RetryTransport) RoundTrip(original *http.Request) (*http.Response, error) {
+func (t *retryTransport) RoundTrip(original *http.Request) (*http.Response, error) {
 
 	if original.Body != nil && original.GetBody != nil {
 		defer func() { _ = original.Body.Close() }()
 	}
+
+	var backoff = t.delay
+
+	if backoff == nil {
+		backoff = delay
+	}
+
 	var (
 		request     = original
 		maxAttempts = max(1, t.config.GetMaxAttempts())
@@ -96,7 +150,7 @@ func (t *RetryTransport) RoundTrip(original *http.Request) (*http.Response, erro
 			return nil, err
 		}
 
-		if false == retry || attempt == maxAttempts {
+		if false == retry || attempt == maxAttempts || false == t.vote(response, attempt) {
 			return response, nil
 		}
 
@@ -130,7 +184,7 @@ func (t *RetryTransport) RoundTrip(original *http.Request) (*http.Response, erro
 		}
 
 		if reason == "" {
-			waitDelay, reason = t.delay(uint(attempt-1)), "backoff"
+			waitDelay, reason = backoff(uint(attempt-1)), "backoff"
 		}
 
 		t.log("retrying request after HTTP %d (attempt %d/%d), waiting %s (%s)", response.StatusCode, attempt, maxAttempts, waitDelay, reason)
@@ -147,25 +201,12 @@ func (t *RetryTransport) RoundTrip(original *http.Request) (*http.Response, erro
 
 }
 
-// delay calculates a deterministic exponential backoff duration (1s, 2s, 4s, 8s, 16s),
-// capped at 30 seconds. Jitter is intentionally omitted since API client operations are
-// typically synchronized with a mutex (running one at a time), making concurrent
-// retry bursts unlikely while keeping retry behavior and logs predictable.
-func (t *RetryTransport) delay(attempt uint) time.Duration {
-
-	if attempt >= 5 {
-		return 30 * time.Second
-	}
-
-	return time.Second * time.Duration(1<<attempt)
-}
-
 // drainAndClose reads and discards up to 4KB of the remaining response body before
 // closing it. In Go's net/http client, a response body must be both fully read
 // and closed so the underlying TCP/TLS connection can be returned to the idle pool
 // for HTTP keep-alive reuse rather than closed and re-established on the next retry.
 // The 4KB limit prevents wasting bandwidth on unexpectedly large error payloads.
-func (t *RetryTransport) drainAndClose(resp *http.Response) {
+func (t *retryTransport) drainAndClose(resp *http.Response) {
 
 	if resp == nil || resp.Body == nil {
 		return
@@ -186,7 +227,7 @@ func (t *RetryTransport) drainAndClose(resp *http.Response) {
 	}
 }
 
-func (t *RetryTransport) wait(ctx context.Context, d time.Duration) error {
+func (t *retryTransport) wait(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil
 	}
@@ -200,4 +241,17 @@ func (t *RetryTransport) wait(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// delay calculates a deterministic exponential backoff duration (1s, 2s, 4s, 8s, 16s),
+// capped at 30 seconds. Jitter is intentionally omitted since API client operations are
+// typically synchronized with a mutex (running one at a time), making concurrent
+// retry bursts unlikely while keeping retry behavior and logs predictable.
+func delay(attempt uint) time.Duration {
+
+	if attempt >= 5 {
+		return 30 * time.Second
+	}
+
+	return time.Second * time.Duration(1<<attempt)
 }
