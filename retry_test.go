@@ -247,3 +247,93 @@ func TestRetryTransport_ContextCancelDuringWait(t *testing.T) {
 		t.Fatal("expected context deadline exceeded error, got nil")
 	}
 }
+
+type trackingReadCloser struct {
+	io.Reader
+	closed *atomic.Int32
+}
+
+func (r trackingReadCloser) Close() error {
+	r.closed.Add(1)
+	return nil
+}
+
+func TestRetryTransport_BufferPoolAndDrain(t *testing.T) {
+	t.Run("SetBufferPool propagates through RetryTransport to inner DebugTransport", func(t *testing.T) {
+		var out bytes.Buffer
+		debugRT := NewDebugTransport(http.DefaultTransport, &mockDebugConfig{level: OutputVerbose, writer: &out})
+		retryRT := NewRetryTransport(debugRT, &mockRetryConfig{
+			maxAttempts: 2,
+			retryCodes:  []int{http.StatusServiceUnavailable},
+		}, nil, nil)
+
+		sharedPool := NewBufferPool()
+		SetBufferPool(retryRT, sharedPool)
+
+		rt := retryRT.(*retryTransport)
+		dt := debugRT.(*debugTransport)
+
+		if rt.getBufferPool() != sharedPool {
+			t.Fatal("expected retryTransport to receive sharedPool")
+		}
+		if dt.getBufferPool() != sharedPool {
+			t.Fatal("expected SetBufferPool to traverse through retryTransport to debugTransport")
+		}
+	})
+
+	t.Run("drains large error bodies and closes intermediate GetBody readers", func(t *testing.T) {
+		var calls atomic.Int32
+		largeErrBody := bytes.Repeat([]byte("x"), 16*1024) // 16KB (> 4KB drain limit)
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			if calls.Add(1) < 3 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write(largeErrBody)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}))
+		defer server.Close()
+
+		cfg := &mockRetryConfig{
+			maxAttempts: 3,
+			retryCodes:  []int{http.StatusServiceUnavailable},
+		}
+
+		rt := NewRetryTransport(http.DefaultTransport, cfg, &testLogger{t: t}, nil)
+		rt.SetBackoffDelay(func(uint) time.Duration { return 5 * time.Millisecond })
+
+		var closedCount atomic.Int32
+		req, err := http.NewRequest(http.MethodPost, server.URL, trackingReadCloser{
+			Reader: bytes.NewReader([]byte("request-payload")),
+			closed: &closedCount,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		req.GetBody = func() (io.ReadCloser, error) {
+			return trackingReadCloser{
+				Reader: bytes.NewReader([]byte("request-payload")),
+				closed: &closedCount,
+			}, nil
+		}
+
+		client := &http.Client{Transport: rt}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_ = resp.Body.Close()
+
+		if calls.Load() != 3 {
+			t.Fatalf("expected 3 attempts, got %d", calls.Load())
+		}
+		// Attempt 1 uses original.Body (closed via defer), Attempt 2 opens a GetBody reader
+		// that must be closed before Attempt 3 opens its own GetBody reader.
+		if closedCount.Load() < 2 {
+			t.Fatalf("expected intermediate GetBody readers to be closed, got closedCount=%d", closedCount.Load())
+		}
+	})
+}

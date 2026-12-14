@@ -7,13 +7,14 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"os"
+	"strconv"
 	"time"
 )
 
 type OutputLevel uint8
 
 type debugTransport struct {
-	inner  http.RoundTripper
+	transport
 	config DebugConfig
 }
 
@@ -57,8 +58,8 @@ func NewDebugTransport(inner http.RoundTripper, config DebugConfig) http.RoundTr
 	}
 
 	return &debugTransport{
-		inner:  inner,
-		config: config,
+		transport: transport{inner: inner},
+		config:    config,
 	}
 }
 
@@ -108,9 +109,9 @@ type DebugAware interface {
 
 const (
 	OutputNone        OutputLevel = 0x00
-	OutputVerbose                 = 0x01
-	OutputVeryVerbose             = 0x02
-	OutputDebug                   = 0x03
+	OutputVerbose     OutputLevel = 0x01
+	OutputVeryVerbose OutputLevel = 0x02
+	OutputDebug       OutputLevel = 0x03
 )
 
 func (t *debugTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -133,7 +134,7 @@ func (t *debugTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	if nil != out && level >= OutputVeryVerbose {
-		dumpWire(req, httputil.DumpRequest, "c", out, level == OutputDebug)
+		dumpWire(t.getBufferPool(), req, httputil.DumpRequest, "c", out, level == OutputDebug)
 	}
 
 	response, err := t.inner.RoundTrip(req)
@@ -141,40 +142,63 @@ func (t *debugTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if out != nil && nil != response {
 
 		if level >= OutputVeryVerbose {
-			dumpWire(response, httputil.DumpResponse, "s", out, level == OutputDebug)
+			dumpWire(t.getBufferPool(), response, httputil.DumpResponse, "s", out, level == OutputDebug)
 		} else {
-			dumpLine(response, out, now)
+			dumpLine(t.getBufferPool(), response, out, now)
 		}
 	}
 
 	return response, err
 }
 
-func dumpLine(response *http.Response, write io.Writer, start time.Time) {
-	var req = response.Request
-	var uri string
-
+func dumpLine(pool *BufferPool, response *http.Response, write io.Writer, start time.Time) {
+	var (
+		req = response.Request
+		uri string
+		buf = pool.Get()
+	)
+	defer buf.Close()
 	if uri = req.RequestURI; "" == uri {
 		uri = req.URL.RequestURI()
 	}
-
-	_, _ = fmt.Fprintf(
-		write,
-		"[%d] %s \"%s HTTP/%d.%d\" %d (%s)\r\n",
-		start.UnixMilli(),
-		req.Method,
-		uri,
-		req.ProtoMajor,
-		req.ProtoMinor,
-		response.StatusCode,
-		time.Now().Sub(start).Round(time.Millisecond),
-	)
+	var num [24]byte
+	buf.WriteByte('[')
+	buf.Write(strconv.AppendInt(num[:0], start.UnixMilli(), 10))
+	buf.WriteString("] ")
+	buf.WriteString(req.Method)
+	buf.WriteString(` "`)
+	buf.WriteString(uri)
+	buf.WriteString(" HTTP/")
+	buf.Write(strconv.AppendInt(num[:0], int64(req.ProtoMajor), 10))
+	buf.WriteByte('.')
+	buf.Write(strconv.AppendInt(num[:0], int64(req.ProtoMinor), 10))
+	buf.WriteString(`" `)
+	buf.Write(strconv.AppendInt(num[:0], int64(response.StatusCode), 10))
+	buf.WriteString(" (")
+	buf.WriteString(time.Since(start).Round(time.Millisecond).String())
+	buf.WriteString(")\r\n")
+	_, _ = write.Write(buf.Bytes())
 }
 
-func dumpWire[T *http.Request | *http.Response](x T, d func(T, bool) ([]byte, error), p string, o io.Writer, z bool) {
+func dumpWire[T *http.Request | *http.Response](pool *BufferPool, x T, d func(T, bool) ([]byte, error), p string, o io.Writer, z bool) {
+
 	if out, err := d(x, z); err == nil {
-		for _, line := range bytes.Split(bytes.TrimRight(out, "\r\n"), []byte("\n")) {
-			_, _ = fmt.Fprintf(o, "[%s] %s\n", p, bytes.TrimRight(line, "\r"))
+		out = bytes.TrimRight(out, "\r\n")
+		var buf = pool.Get()
+		defer buf.Close()
+		for len(out) > 0 {
+			line, rest, found := bytes.Cut(out, []byte("\n"))
+			line = bytes.TrimRight(line, "\r")
+			buf.WriteByte('[')
+			buf.WriteString(p)
+			buf.WriteString("] ")
+			buf.Write(line)
+			buf.WriteByte('\n')
+			if !found {
+				break
+			}
+			out = rest
 		}
+		_, _ = o.Write(buf.Bytes())
 	}
 }

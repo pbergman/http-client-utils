@@ -3,6 +3,7 @@ package clientutils
 import (
 	"iter"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"sync"
@@ -35,6 +36,10 @@ func NewTransportHandler(inner http.RoundTripper, modifiers ...RequestModifier) 
 	return handler
 }
 
+func (t *TransportHandler) Unwrap() http.RoundTripper {
+	return t.inner
+}
+
 func (t *TransportHandler) AddModifier(modifier RequestModifier, idx int) {
 	if modifier == nil {
 		return
@@ -63,17 +68,31 @@ func (t *TransportHandler) iterate() iter.Seq[RequestModifier] {
 	}
 }
 
-func (t *TransportHandler) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := sync.OnceValue(func() *http.Request {
-		return req.Clone(req.Context())
-	})
+func (t *TransportHandler) update(req *http.Request) (*http.Request, error) {
+	t.locker.RLock()
+	defer t.locker.RUnlock()
 
-	for mod := range t.iterate() {
-		req = clone()
+	if len(t.modifiers) == 0 {
+		return req, nil
+	}
 
+	req = req.Clone(req.Context())
+
+	for _, mod := range t.modifiers {
 		if err := mod(req); err != nil {
 			return nil, err
 		}
+	}
+
+	return req, nil
+}
+
+func (t *TransportHandler) RoundTrip(req *http.Request) (*http.Response, error) {
+
+	req, err := t.update(req)
+
+	if err != nil {
+		return nil, err
 	}
 
 	return t.inner.RoundTrip(req)
@@ -89,12 +108,29 @@ func BaseURIModifier(base *url.URL) RequestModifier {
 }
 
 func JSONHeadersModifier() RequestModifier {
+	return HeadersModifier(map[string][]string{
+		"Content-Type": {"application/json"},
+		"Accept":       {"application/json"},
+	})
+}
+
+func HeadersModifier(values map[string][]string) RequestModifier {
+
+	if len(values) == 0 {
+		return nil
+	}
+
+	var headers = make(map[string][]string, len(values))
+
+	for k, v := range values {
+		headers[textproto.CanonicalMIMEHeaderKey(k)] = slices.Clone(v)
+	}
+
 	return func(req *http.Request) error {
-		if req.Header.Get("Content-Type") == "" {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		if req.Header.Get("Accept") == "" {
-			req.Header.Set("Accept", "application/json")
+		for k, v := range values {
+			if 0 == len(req.Header[k]) {
+				req.Header[k] = v
+			}
 		}
 		return nil
 	}

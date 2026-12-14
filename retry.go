@@ -43,7 +43,7 @@ type RetryConfig interface {
 	// GetMaxAttempts should return the maximum number of attempts,
 	// including the initial request, before the client fails.
 	GetMaxAttempts() int
-	// GetRetryCodes will return HTTP status codes that able to
+	// GetRetryCodes will return HTTP status codes that are able to
 	// trigger a retry.
 	GetRetryCodes() []int
 }
@@ -57,7 +57,7 @@ type RetryTransport interface {
 }
 
 type retryTransport struct {
-	inner  http.RoundTripper
+	transport
 	config RetryConfig
 	parser DelayParser
 	logger Logger
@@ -72,12 +72,12 @@ func NewRetryTransport(inner http.RoundTripper, config RetryConfig, logger Logge
 	}
 
 	return &retryTransport{
-		inner:  inner,
-		delay:  delay,
-		config: config,
-		logger: logger,
-		parser: parser,
-		voters: voters,
+		transport: transport{inner: inner},
+		delay:     delay,
+		config:    config,
+		logger:    logger,
+		parser:    parser,
+		voters:    voters,
 	}
 }
 
@@ -154,6 +154,10 @@ func (t *retryTransport) RoundTrip(original *http.Request) (*http.Response, erro
 			return response, nil
 		}
 
+		if request != original && request.Body != nil {
+			_ = request.Body.Close()
+		}
+
 		request = original.Clone(original.Context())
 
 		if original.Body != nil {
@@ -212,18 +216,20 @@ func (t *retryTransport) drainAndClose(resp *http.Response) {
 		return
 	}
 
-	var faults []error
+	var buf = t.getBufferPool().Get()
+	defer buf.Close()
 
-	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
-		faults = append(faults, err)
-	}
+	// Ensure a 4KB scratch slice without exceeding bufferMaxSize (64KB).
+	buf.Grow(4096)
 
-	if err := resp.Body.Close(); err != nil {
-		faults = append(faults, err)
-	}
+	var scratch = buf.AvailableBuffer()[:4096]
 
-	if len(faults) > 0 {
-		t.log("failed to drain response body after HTTP %d: %v", resp.StatusCode, errors.Join(faults...))
+	_, copyErr := io.CopyBuffer(io.Discard, io.LimitReader(resp.Body, 4096), scratch)
+
+	closeErr := resp.Body.Close()
+
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		t.log("failed to drain response body after HTTP %d: %v", resp.StatusCode, err)
 	}
 }
 

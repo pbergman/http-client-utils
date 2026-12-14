@@ -1,6 +1,7 @@
 package clientutils
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -181,4 +182,67 @@ func TestTransportHandler_ConcurrentAccess(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+func TestMapHeadersModifier(t *testing.T) {
+	t.Run("returns nil when map is empty", func(t *testing.T) {
+		if mod := HeadersModifier(nil); mod != nil {
+			t.Error("expected nil modifier for nil map")
+		}
+		if mod := HeadersModifier(map[string][]string{}); mod != nil {
+			t.Error("expected nil modifier for empty map")
+		}
+	})
+
+	t.Run("canonicalizes keys and supports multi-value headers", func(t *testing.T) {
+		input := map[string][]string{
+			"x-custom-header": {"val1", "val2"},
+		}
+		mod := HeadersModifier(input)
+
+		// Mutate caller's map after creating modifier to ensure isolation.
+		input["x-custom-header"][0] = "mutated"
+		input["x-injected"] = []string{"bad"}
+
+		req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+		if err := mod(req); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got := req.Header.Values("X-Custom-Header"); !slices.Equal(got, []string{"val1", "val2"}) {
+			t.Errorf("expected [val1 val2], got %v", got)
+		}
+		if req.Header.Get("X-Injected") != "" {
+			t.Error("expected post-construction map mutation not to affect modifier")
+		}
+
+		// Mutate request header slice and verify a subsequent request is unaffected.
+		req.Header.Add("X-Custom-Header", "val3")
+
+		req2, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+		if err := mod(req2); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := req2.Header.Values("X-Custom-Header"); !slices.Equal(got, []string{"val1", "val2"}) {
+			t.Errorf("expected subsequent request to still receive [val1 val2], got %v", got)
+		}
+	})
+}
+
+func TestTransportHandler_UnwrapAndSetBufferPool(t *testing.T) {
+	var out bytes.Buffer
+	debugRT := NewDebugTransport(http.DefaultTransport, &mockDebugConfig{level: OutputVerbose, writer: &out})
+	handler := NewTransportHandler(debugRT, JSONHeadersModifier())
+
+	if handler.Unwrap() != debugRT {
+		t.Fatal("expected TransportHandler.Unwrap() to return inner debugRT")
+	}
+
+	sharedPool := NewBufferPool()
+	SetBufferPool(handler, sharedPool)
+
+	dt := debugRT.(*debugTransport)
+	if dt.getBufferPool() != sharedPool {
+		t.Fatal("expected SetBufferPool to pass through TransportHandler to inner debugTransport")
+	}
 }

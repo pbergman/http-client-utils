@@ -33,6 +33,7 @@ handler := clientutils.NewTransportHandler(
 	clientutils.BaseURIModifier(baseURI),
 	clientutils.UserAgentModifier[Client](""), // "" generates a default User-Agent from build info
 	clientutils.JSONHeadersModifier(),
+    clientutils.HeadersModifier(http.Header{"X-Api-Version": {"2"}}),
 	func(req *http.Request) error {
 		req.Header.Set("Authorization", "Bearer "+token)
 		return nil
@@ -108,6 +109,19 @@ http.Client
                     └── DebugTransport (logs wire traffic per attempt)
                           └── http.DefaultTransport
 ```
+
+### 5. Shared Buffer Pool
+
+`DebugTransport` and `RetryTransport` lazily initialize internal `BufferPool` instances on demand to avoid heap allocations during wire logging and response draining. To share a single pool across your entire transport stack, pass your `http.RoundTripper` or `*http.Client` to `SetBufferPool`:
+
+```go
+pool := clientutils.NewBufferPool()
+client := clientutils.SetBufferPool(&http.Client{
+	Transport: retryTransport,
+}, pool)
+```
+
+`BufferPool` can also be used directly in application code. Buffers up to 64KB are automatically reset and recycled on `Close()`, while larger buffers are left for garbage collection. Call `buf.Pin()` when retaining `buf.Bytes()` beyond `defer buf.Close()`, then `buf.Unpin()` and `buf.Close()` when finished.
 
 ## License
 
